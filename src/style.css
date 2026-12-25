@@ -123,3 +123,10 @@ dialog .actions { justify-content: flex-end; }
   box-shadow: 0 4px 16px #22251c1a;
 }
 .language-options button[aria-pressed="true"] { background: var(--tint); }
+
+.grid > .duration-timeline { grid-column: 1 / -1; }
+.day-track { position: relative; overflow: hidden; height: 18px; border-radius: 6px; background: var(--tint); }
+.day-segment { position: absolute; inset-block: 0; min-width: 2px; background: var(--accent); }
+.day-labels { display: flex; justify-content: space-between; margin-block: .35rem .85rem; color: var(--muted); font-size: .82rem; }
+.duration-events { max-height: 18rem; overflow: auto; }
+.bars summary:has(+ .duration-timeline) { grid-template-columns: auto auto minmax(0, 1fr) max-content; }

@@ -9,6 +9,27 @@ const localDateTime = (at: number) => {
   const local = new Date(at);
   return new Date(at - local.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 };
+const dayKey = (at: number) => localDateTime(at).slice(0, 10);
+
+function dayBounds(day: string) {
+  const start = new Date(day + 'T00:00');
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return { start: start.getTime(), end: end.getTime() };
+}
+
+function dailyIntervals(entries: Entry[], day: string, now: number) {
+  const { start, end } = dayBounds(day);
+  return entries.flatMap(entry => {
+    const until = entry.endsAt ?? now;
+    if (entry.at >= end || until < start || (until === start && entry.at < start)) return [];
+    return [{ entry, from: Math.max(start, entry.at), to: Math.min(end, until) }];
+  });
+}
+
+const readDateTime = (time: string, original?: number | null) =>
+  original != null && time === localDateTime(original) ? original : new Date(time).getTime();
+
 const theme = (activity: Activity) => ({
   '--accent': activity.color, '--tint': activity.tint,
 }) as CSSProperties;
@@ -25,7 +46,7 @@ async function request<T>(path = '', method = 'GET', body?: object): Promise<T> 
     body: body && JSON.stringify(body),
   });
   if (!response.ok) {
-    throw new RequestError(response.status === 400 ? 'invalidEntry' : response.status === 404 ? 'missingEntry' : 'connectionError');
+    throw new RequestError(response.status === 400 ? 'invalidEntry' : response.status === 404 ? 'missingEntry' : response.status === 409 ? 'overlappingInterval' : 'connectionError');
   }
   return response.status === 204 ? undefined as T : response.json();
 }
@@ -67,7 +88,7 @@ function App() {
   const [error, setError] = useState<MessageKey | ''>('');
   const [notice, setNotice] = useState<MessageKey | ''>('');
   const [busy, setBusy] = useState(false);
-  const [editor, setEditor] = useState<{ activity: Activity['id']; id?: number; original?: number; time: string }>();
+  const [editor, setEditor] = useState<{ activity: Activity['id']; id?: number; original?: number; time: string; originalEnd?: number | null; end?: string }>();
   const [deleting, setDeleting] = useState<Entry>();
   const [limit, setLimit] = useState(30);
 
@@ -111,11 +132,29 @@ function App() {
     }
   }
 
-  async function save(activity: Activity['id'], at?: number, id?: number) {
+  function store(saved: Entry) {
+    setEntries(previous => [...(previous ?? []).filter(entry => entry.id !== saved.id), saved]
+      .sort((a, b) => b.at - a.at || b.id - a.id));
+  }
+
+  async function toggleInterval(activity: Activity, open?: Entry) {
     await mutate(async () => {
-      const saved = await request<Entry>(id ? '/' + id : '', id ? 'PUT' : 'POST', { activity, at });
-      setEntries(previous => [...(previous ?? []).filter(entry => entry.id !== saved.id), saved]
-        .sort((a, b) => b.at - a.at || b.id - a.id));
+      try {
+        store(await (open
+          ? request<Entry>('/' + open.id + '/finish', 'POST')
+          : request<Entry>('', 'POST', { activity: activity.id, endsAt: null })));
+      } catch (failure) {
+        if (errorKey(failure) !== 'overlappingInterval') throw failure;
+        setEntries(await request<Entry[]>());
+        throw new RequestError('intervalChanged');
+      }
+    }, open ? 'sleepEnded' : 'sleepStarted');
+  }
+
+  async function save(activity: Activity['id'], at?: number, id?: number, endsAt?: number | null) {
+    await mutate(async () => {
+      const saved = await request<Entry>(id ? '/' + id : '', id ? 'PUT' : 'POST', { activity, at, endsAt });
+      store(saved);
       setEditor(undefined);
     }, id ? 'changesSaved' : 'activitySaved');
   }
@@ -123,14 +162,24 @@ function App() {
   function submit(event: FormEvent) {
     event.preventDefault();
     if (!editor) return;
-    const at = editor.original !== undefined && editor.time === localDateTime(editor.original)
-      ? editor.original : new Date(editor.time).getTime();
+    const at = readDateTime(editor.time, editor.original);
     if (!Number.isFinite(at)) {
       setError('invalidDateTime');
       return;
     }
-    void save(editor.activity, at, editor.id);
+    const duration = activities.some(item => item.id === editor.activity && item.unit === 'duration');
+    let endsAt: number | null | undefined;
+    if (duration) {
+      endsAt = editor.end ? readDateTime(editor.end, editor.originalEnd) : null;
+      if (endsAt === null ? editor.originalEnd !== null : !Number.isFinite(endsAt) || endsAt < at) {
+        setError('invalidInterval');
+        return;
+      }
+    }
+    void save(editor.activity, at, editor.id, endsAt);
   }
+
+  const durationEditor = activities.some(item => item.id === editor?.activity && item.unit === 'duration');
 
   return <>
     <header className="top"><div className="shell header">
@@ -151,11 +200,24 @@ function App() {
       {error && <p className="error" role="alert">{t[error]} {!entries && <button onClick={load}>{t.retry}</button>}</p>}
       {!entries && !error && <p role="status">{t.loading}</p>}
       {page === 'prehled' && <div className="grid">
-        {activities.map(activity => <Timeline locale={locale} key={activity.id} activity={activity}
-          entries={(entries ?? []).filter(entry => entry.activity === activity.id && entry.at >= now - DAY && entry.at <= now)}
-          loading={!entries} now={now} disabled={busy || !entries}
-          onNow={() => void save(activity.id)}
-          onPick={() => setEditor({ activity: activity.id, time: localDateTime(Date.now()) })} />)}
+        {activities.map(activity => {
+          const records = (entries ?? []).filter(entry => entry.activity === activity.id);
+          const disabled = busy || !entries;
+          const onPick = () => {
+            const time = localDateTime(Date.now());
+            setError('');
+            setEditor({ activity: activity.id, time, end: activity.unit === 'duration' ? time : undefined });
+          };
+          if (activity.unit === 'duration') {
+            const open = records.find(entry => entry.endsAt === null);
+            return <DurationTimeline key={activity.id} locale={locale} activity={activity} entries={records}
+              day={dayKey(now)} now={now} controls={{ disabled, running: !!open, onPick,
+                onLog: () => void toggleInterval(activity, open) }} />;
+          }
+          return <Timeline locale={locale} key={activity.id} activity={activity}
+            entries={records.filter(entry => entry.at >= now - DAY && entry.at <= now)}
+            loading={!entries} now={now} disabled={disabled} onNow={() => void save(activity.id)} onPick={onPick} />;
+        })}
       </div>}
       {page === 'grafy' && entries && <Charts locale={locale} entries={entries} now={now} />}
       {page === 'zaznamy' && entries && <section className="panel" aria-label={t.savedRecords}>
@@ -165,9 +227,15 @@ function App() {
           if (!activity) return null;
           return <li key={entry.id} className="record" style={theme(activity)}>
             <span className="tile" aria-hidden="true">{activity.icon}</span>
-            <div className="record-label"><strong>{activity.label[language]}</strong><time dateTime={new Date(entry.at).toISOString()}>{dateTime(entry.at)}</time></div>
+            <div className="record-label"><strong>{activity.label[language]}</strong><time dateTime={new Date(entry.at).toISOString()}>{dateTime(entry.at)}</time>
+              {activity.unit === 'duration' && <span className="muted">– {entry.endsAt == null ? t.sleeping : dateTime(entry.endsAt)}</span>}
+            </div>
             <div className="actions">
-              <button disabled={busy} onClick={() => setEditor({ id: entry.id, activity: entry.activity, original: entry.at, time: localDateTime(entry.at) })}>{t.edit}</button>
+              <button disabled={busy} onClick={() => {
+                setError('');
+                setEditor({ id: entry.id, activity: entry.activity, original: entry.at, time: localDateTime(entry.at),
+                  originalEnd: entry.endsAt, end: entry.endsAt == null ? '' : localDateTime(entry.endsAt) });
+              }}>{t.edit}</button>
               <button className="danger-text" disabled={busy} onClick={() => setDeleting(entry)}>{t.delete}</button>
             </div>
           </li>;
@@ -180,10 +248,13 @@ function App() {
       <form onSubmit={submit}>
         <label>{t.activity}<select value={editor.activity} onChange={event => {
           const activity = activities.find(item => item.id === event.target.value);
-          if (activity) setEditor({ ...editor, activity: activity.id });
-        }}>{activities.map(item => <option key={item.id} value={item.id}>{item.label[language]}</option>)}</select></label>
-        <label>{t.dateAndTime}<input type="datetime-local" required max={localDateTime(Date.now())}
+          if (activity) setEditor({ ...editor, activity: activity.id, end: editor.end || editor.time });
+        }}>{activities.filter(item => !editor.id || (item.unit === 'duration') === durationEditor).map(item => <option key={item.id} value={item.id}>{item.label[language]}</option>)}</select></label>
+        <label>{durationEditor ? t.intervalStart : t.dateAndTime}<input type="datetime-local" required max={localDateTime(Date.now())}
           value={editor.time} onChange={event => setEditor({ ...editor, time: event.target.value })} /></label>
+        {durationEditor && <label>{t.intervalEnd}<input type="datetime-local"
+          required={editor.originalEnd !== null} min={editor.time} max={localDateTime(Date.now())}
+          value={editor.end ?? ''} onChange={event => setEditor({ ...editor, end: event.target.value })} /></label>}
         {error && <p className="error" role="alert">{t[error]}</p>}
         <div className="actions"><button type="button" disabled={busy} onClick={() => setEditor(undefined)}>{t.cancel}</button>
           <button className="primary" disabled={busy}>{t.save}</button></div>
@@ -318,6 +389,43 @@ function Timeline(props: TimelineProps) {
   </section>;
 }
 
+function DurationTimeline({ activity, entries, day, now, locale, controls }: {
+  activity: Activity; entries: Entry[]; day: string; now: number; locale: Locale;
+  controls?: { disabled: boolean; running: boolean; onLog: () => void; onPick: () => void };
+}) {
+  const { language, messages: t, formatDay, formatTime } = locale;
+  const { start, end } = dayBounds(day);
+  const intervals = dailyIntervals(entries, day, now);
+  const total = intervals.reduce((sum, interval) => sum + interval.to - interval.from, 0);
+  const position = (milliseconds: number) => milliseconds / (end - start) * 100 + '%';
+
+  return <section className="panel timeline duration-timeline" style={theme(activity)}>
+    <div className="card-title"><span className="tile" aria-hidden="true">{activity.icon}</span><h2>{activity.label[language]}</h2></div>
+    <div className="last"><span>{t.totalSleep}</span><strong>{elapsed(total)}</strong>
+      {controls?.running && <span>{t.sleeping}</span>}
+    </div>
+    {controls && <div className="actions quick">
+      <button className="primary" disabled={controls.disabled} onClick={controls.onLog}>{t.log}</button>
+      <button disabled={controls.disabled} onClick={controls.onPick}>{t.enterTime}</button>
+    </div>}
+    <h3>{t.timeline}</h3>
+    <div className="event-group">
+      <h4><time dateTime={day}>{formatDay(day)}</time></h4>
+      <div className="day-track" aria-hidden="true">
+        {intervals.map(({ entry, from, to }) => <span key={entry.id} className="day-segment"
+          style={{ left: position(from - start), width: position(to - from) }} />)}
+      </div>
+      <div className="day-labels" aria-hidden="true"><span>00:00</span><span>23:59</span></div>
+      {intervals.length ? <ol className="events duration-events">{intervals.map(({ entry, from, to }) => <li key={entry.id}>
+        <div><time dateTime={new Date(from).toISOString()}>{formatTime(from)}</time> –{' '}
+          {entry.endsAt === null && to < end ? t.sleeping :
+            <time dateTime={new Date(to).toISOString()}>{to === end ? '24:00' : formatTime(to)}</time>}
+        </div>
+      </li>)}</ol> : <p className="muted">{t.noRecordsForDay}</p>}
+    </div>
+  </section>;
+}
+
 function Charts({ entries, now, locale }: { entries: Entry[]; now: number; locale: Locale }) {
   const { language, messages: t, formatDay } = locale;
   const today = localDateTime(now).slice(0, 10);
@@ -328,17 +436,25 @@ function Charts({ entries, now, locale }: { entries: Entry[]; now: number; local
   const valid = start && end && start <= end;
   const counts = new Map<string, Map<string, Entry[]>>();
   if (valid) for (const entry of entries) {
-    const day = localDateTime(entry.at).slice(0, 10);
-    if (day < start || day > end) continue;
-    const bucket = counts.get(day) ?? new Map<string, Entry[]>();
-    const records = bucket.get(entry.activity) ?? [];
-    records.push(entry);
-    bucket.set(entry.activity, records);
-    counts.set(day, bucket);
+    const activity = activities.find(item => item.id === entry.activity);
+    const first = dayKey(entry.at);
+    const last = activity?.unit === 'duration' ? dayKey(Math.max(entry.at, (entry.endsAt ?? now) - 1)) : first;
+    for (let day = first < start ? start : first; day <= end && day <= last; day = dayKey(dayBounds(day).end)) {
+      const bucket = counts.get(day) ?? new Map<string, Entry[]>();
+      const records = bucket.get(entry.activity) ?? [];
+      records.push(entry);
+      bucket.set(entry.activity, records);
+      counts.set(day, bucket);
+    }
   }
   const days = [...counts.keys()].sort();
-  let peak = 1;
-  for (const bucket of counts.values()) for (const records of bucket.values()) peak = Math.max(peak, records.length);
+  const peaks = { time: 1, duration: 1 };
+  const measure = (activity: Activity, records: Entry[], day: string) => activity.unit === 'time' ? records.length :
+    dailyIntervals(records, day, now).reduce((sum, interval) => sum + interval.to - interval.from, 0);
+  for (const activity of activities) for (const day of days) {
+    const records = counts.get(day)?.get(activity.id) ?? [];
+    peaks[activity.unit] = Math.max(peaks[activity.unit], measure(activity, records, day));
+  }
   return <>
     <section className="panel filters" aria-label={t.chartPeriod}>
       <label>{t.from}<input type="date" value={start} onChange={event => setStart(event.target.value)} /></label>
@@ -351,14 +467,17 @@ function Charts({ entries, now, locale }: { entries: Entry[]; now: number; local
           <p className="muted">{t.chartDays}</p>
           <ul className="bars">{days.map(day => {
             const records = counts.get(day)?.get(activity.id) ?? [];
+            const value = measure(activity, records, day);
             return <li key={day}><details>
               <summary>
                 <span className="chart-toggle" aria-hidden="true">▸</span>
                 <time dateTime={day}>{formatDay(day)}</time>
-                <span className="track" aria-hidden="true"><span className="bar" style={{ width: records.length / peak * 100 + '%' }} /></span>
-                <strong>{records.length}</strong>
+                <span className="track" aria-hidden="true"><span className="bar" style={{ width: value / peaks[activity.unit] * 100 + '%' }} /></span>
+                <strong>{activity.unit === 'duration' ? elapsed(value) : value}</strong>
               </summary>
-              <Timeline locale={locale} activity={activity} entries={records} day={day} />
+               {activity.unit === 'duration'
+                ? <DurationTimeline locale={locale} activity={activity} entries={records} day={day} now={now} />
+                : <Timeline locale={locale} activity={activity} entries={records} day={day} />}
             </details></li>;
           })}</ul>
         </> : <p className="muted">{t.noRecordsForPeriod}</p>}
