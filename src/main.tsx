@@ -228,7 +228,9 @@ function App() {
           return <li key={entry.id} className="record" style={theme(activity)}>
             <span className="tile" aria-hidden="true">{activity.icon}</span>
             <div className="record-label"><strong>{activity.label[language]}</strong><time dateTime={new Date(entry.at).toISOString()}>{dateTime(entry.at)}</time>
-              {activity.unit === 'duration' && <span className="muted">– {entry.endsAt == null ? t.sleeping : dateTime(entry.endsAt)}</span>}
+              {activity.unit === 'duration' && <span className="muted">
+                – {entry.endsAt == null ? t.sleeping : dateTime(entry.endsAt)} · {elapsed((entry.endsAt ?? now) - entry.at)}
+              </span>}
             </div>
             <div className="actions">
               <button disabled={busy} onClick={() => {
@@ -389,6 +391,16 @@ function Timeline(props: TimelineProps) {
   </section>;
 }
 
+function DayTrack({ intervals, start, end }: {
+  intervals: ReturnType<typeof dailyIntervals>; start: number; end: number;
+}) {
+  const position = (milliseconds: number) => milliseconds / (end - start) * 100 + '%';
+  return <span className="day-track" aria-hidden="true">
+    {intervals.map(({ entry, from, to }) => <span key={entry.id} className="day-segment"
+      style={{ left: position(from - start), width: position(to - from) }} />)}
+  </span>;
+}
+
 function DurationTimeline({ activity, entries, day, now, locale, controls }: {
   activity: Activity; entries: Entry[]; day: string; now: number; locale: Locale;
   controls?: { disabled: boolean; running: boolean; onLog: () => void; onPick: () => void };
@@ -397,8 +409,6 @@ function DurationTimeline({ activity, entries, day, now, locale, controls }: {
   const { start, end } = dayBounds(day);
   const intervals = dailyIntervals(entries, day, now);
   const total = intervals.reduce((sum, interval) => sum + interval.to - interval.from, 0);
-  const position = (milliseconds: number) => milliseconds / (end - start) * 100 + '%';
-
   return <section className="panel timeline duration-timeline" style={theme(activity)}>
     <div className="card-title"><span className="tile" aria-hidden="true">{activity.icon}</span><h2>{activity.label[language]}</h2></div>
     <div className="last"><span>{t.totalSleep}</span><strong>{elapsed(total)}</strong>
@@ -411,15 +421,13 @@ function DurationTimeline({ activity, entries, day, now, locale, controls }: {
     <h3>{t.timeline}</h3>
     <div className="event-group">
       <h4><time dateTime={day}>{formatDay(day)}</time></h4>
-      <div className="day-track" aria-hidden="true">
-        {intervals.map(({ entry, from, to }) => <span key={entry.id} className="day-segment"
-          style={{ left: position(from - start), width: position(to - from) }} />)}
-      </div>
+      <DayTrack intervals={intervals} start={start} end={end} />
       <div className="day-labels" aria-hidden="true"><span>00:00</span><span>23:59</span></div>
       {intervals.length ? <ol className="events duration-events">{intervals.map(({ entry, from, to }) => <li key={entry.id}>
         <div><time dateTime={new Date(from).toISOString()}>{formatTime(from)}</time> –{' '}
           {entry.endsAt === null && to < end ? t.sleeping :
             <time dateTime={new Date(to).toISOString()}>{to === end ? '24:00' : formatTime(to)}</time>}
+          {' · '}<span>{elapsed(to - from)}</span>
         </div>
       </li>)}</ol> : <p className="muted">{t.noRecordsForDay}</p>}
     </div>
@@ -448,12 +456,10 @@ function Charts({ entries, now, locale }: { entries: Entry[]; now: number; local
     }
   }
   const days = [...counts.keys()].sort();
-  const peaks = { time: 1, duration: 1 };
-  const measure = (activity: Activity, records: Entry[], day: string) => activity.unit === 'time' ? records.length :
-    dailyIntervals(records, day, now).reduce((sum, interval) => sum + interval.to - interval.from, 0);
-  for (const activity of activities) for (const day of days) {
-    const records = counts.get(day)?.get(activity.id) ?? [];
-    peaks[activity.unit] = Math.max(peaks[activity.unit], measure(activity, records, day));
+  let peakCount = 1;
+  for (const activity of activities) {
+    if (activity.unit === 'duration') continue;
+    for (const day of days) peakCount = Math.max(peakCount, counts.get(day)?.get(activity.id)?.length ?? 0);
   }
   return <>
     <section className="panel filters" aria-label={t.chartPeriod}>
@@ -467,15 +473,22 @@ function Charts({ entries, now, locale }: { entries: Entry[]; now: number; local
           <p className="muted">{t.chartDays}</p>
           <ul className="bars">{days.map(day => {
             const records = counts.get(day)?.get(activity.id) ?? [];
-            const value = measure(activity, records, day);
+            const duration = activity.unit === 'duration';
+            const intervals = duration ? dailyIntervals(records, day, now) : [];
+            const total = intervals.reduce((sum, { from, to }) => sum + to - from, 0);
             return <li key={day}><details>
-              <summary>
+              <summary className={duration ? 'duration-summary' : undefined}>
                 <span className="chart-toggle" aria-hidden="true">▸</span>
                 <time dateTime={day}>{formatDay(day)}</time>
-                <span className="track" aria-hidden="true"><span className="bar" style={{ width: value / peaks[activity.unit] * 100 + '%' }} /></span>
-                <strong>{activity.unit === 'duration' ? elapsed(value) : value}</strong>
+                {duration ? <>
+                  <strong>{elapsed(total)}</strong>
+                  <DayTrack intervals={intervals} {...dayBounds(day)} />
+                </> : <>
+                  <span className="track" aria-hidden="true"><span className="bar" style={{ width: records.length / peakCount * 100 + '%' }} /></span>
+                  <strong>{records.length}</strong>
+                </>}
               </summary>
-               {activity.unit === 'duration'
+              {duration
                 ? <DurationTimeline locale={locale} activity={activity} entries={records} day={day} now={now} />
                 : <Timeline locale={locale} activity={activity} entries={records} day={day} />}
             </details></li>;

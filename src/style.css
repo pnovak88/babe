@@ -125,8 +125,10 @@ dialog .actions { justify-content: flex-end; }
 .language-options button[aria-pressed="true"] { background: var(--tint); }
 
 .grid > .duration-timeline { grid-column: 1 / -1; }
-.day-track { position: relative; overflow: hidden; height: 18px; border-radius: 6px; background: var(--tint); }
+.day-track { display: block; position: relative; overflow: hidden; height: 18px; border-radius: 6px; background: var(--tint); }
 .day-segment { position: absolute; inset-block: 0; min-width: 2px; background: var(--accent); }
 .day-labels { display: flex; justify-content: space-between; margin-block: .35rem .85rem; color: var(--muted); font-size: .82rem; }
 .duration-events { max-height: 18rem; overflow: auto; }
-.bars summary:has(+ .duration-timeline) { grid-template-columns: auto auto minmax(0, 1fr) max-content; }
+.bars .duration-summary { grid-template-columns: auto minmax(0, 1fr) max-content; }
+.duration-summary .day-track { grid-column: 1 / -1; height: 12px; }
+.bars details[open] > .duration-summary .day-track { display: none; }
