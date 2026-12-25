@@ -1,13 +1,15 @@
-# Deníček miminka
+# Baby Diary
 
 ```sh
 docker compose up --build -d
 ```
 
-Otevřete http://localhost:8090. Na telefonu ve stejné síti otevřete adresu počítače s portem 8090.
+Open [localhost:8090](http://localhost:8090). On a phone connected to the same network, open the host computer's IP address on port 8090.
 
-Na přehledu zapíšete krmení nebo přebalení aktuálním časem i ručně. Každý úkon má vlastní časovou osu za posledních 24 hodin. V grafech lze vybrat první a poslední den období. V záznamech lze upravit typ úkonu a jeho čas nebo záznam smazat.
+On the **Overview**, log a feeding or diaper change with the current time or enter the time manually. Each activity has its own timeline for the last 24 hours. In **Charts**, choose a date range and expand a day to see its timeline. In **Records**, you can change an entry's activity type or time, or delete it.
 
-SQLite ukládá data do pojmenovaného Docker svazku `diary-data`. Příkaz `docker compose down` svazek zachová. Nové typy úkonů se přidávají do seznamu v `src/activities.ts`.
+To switch between Czech and English, open the flag menu in the header and choose a flag. The browser remembers your choice.
 
-Aplikace má jeden společný deník bez uživatelských účtů. Každý s přístupem na port 8080 může záznamy zobrazit, upravit i smazat.
+SQLite stores the data in the named Docker volume `diary-data`. Running `docker compose down` keeps the volume. To add an activity type, update the list in `src/activities.ts`.
+
+The app has one shared diary and no user accounts. Anyone with access to the app can view, edit, or delete records.

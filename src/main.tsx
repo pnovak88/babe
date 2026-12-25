@@ -1,12 +1,10 @@
-import { useEffect, useState, type CSSProperties, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { activities, type Activity, type Entry } from './activities.ts';
+import { getLocale, initialLanguage, languageKey, type Language, type Locale, type MessageKey } from './i18n.ts';
 import './style.css';
 
 const DAY = 86_400_000;
-const dateFormat = new Intl.DateTimeFormat('cs', { dateStyle: 'medium' });
-const timeFormat = new Intl.DateTimeFormat('cs', { hour: '2-digit', minute: '2-digit' });
-const dateTime = (at: number) => dateFormat.format(at) + ' · ' + timeFormat.format(at);
 const localDateTime = (at: number) => {
   const local = new Date(at);
   return new Date(at - local.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
@@ -16,7 +14,6 @@ const theme = (activity: Activity) => ({
 }) as CSSProperties;
 const elapsed = (milliseconds: number) => {
   const minutes = Math.max(0, Math.floor(milliseconds / 60_000));
-  if (minutes === 0) return 'Právě teď';
   const hours = Math.floor(minutes / 60);
   return hours ? hours + ' h ' + minutes % 60 + ' min' : minutes + ' min';
 };
@@ -28,25 +25,47 @@ async function request<T>(path = '', method = 'GET', body?: object): Promise<T> 
     body: body && JSON.stringify(body),
   });
   if (!response.ok) {
-    const details = await response.json().catch(() => null);
-    throw new Error(details?.error ?? 'Spojení se serverem se nezdařilo.');
+    throw new RequestError(response.status === 400 ? 'invalidEntry' : response.status === 404 ? 'missingEntry' : 'connectionError');
   }
   return response.status === 204 ? undefined as T : response.json();
 }
 
+class RequestError extends Error {
+  constructor(readonly key: MessageKey) {
+    super(key);
+  }
+}
+
+const errorKey = (failure: unknown): MessageKey =>
+  failure instanceof RequestError ? failure.key : 'connectionError';
+
 const pages = [
-  { id: 'prehled', label: 'Přehled', icon: '⌂' },
-  { id: 'grafy', label: 'Grafy', icon: '▥' },
-  { id: 'zaznamy', label: 'Záznamy', icon: '☷' },
-];
+  { id: 'prehled', label: 'overview', title: 'overviewTitle', description: 'overviewDescription', icon: '⌂' },
+  { id: 'grafy', label: 'charts', title: 'charts', description: 'chartsDescription', icon: '▥' },
+  { id: 'zaznamy', label: 'records', title: 'records', description: 'recordsDescription', icon: '☷' },
+] as const;
 const currentPage = () => pages.find(page => '#' + page.id === location.hash)?.id ?? 'prehled';
 
 function App() {
   const [page, setPage] = useState(currentPage);
+  const [language, setLanguage] = useState(initialLanguage);
+  const locale = getLocale(language);
+  const { messages: t, dateTime } = locale;
+  const activePage = pages.find(item => item.id === page)!;
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+    document.title = t.brand;
+    try {
+      localStorage.setItem(languageKey, language);
+    } catch {
+      // The selected language still applies to this page when storage is unavailable.
+    }
+  }, [language, t.brand]);
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [now, setNow] = useState(Date.now);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [error, setError] = useState<MessageKey | ''>('');
+  const [notice, setNotice] = useState<MessageKey | ''>('');
   const [busy, setBusy] = useState(false);
   const [editor, setEditor] = useState<{ activity: Activity['id']; id?: number; original?: number; time: string }>();
   const [deleting, setDeleting] = useState<Entry>();
@@ -58,7 +77,7 @@ function App() {
       setEntries(await request<Entry[]>());
       setNow(Date.now());
     } catch (failure) {
-      setError((failure as Error).message);
+      setError(errorKey(failure));
     }
   }
 
@@ -77,7 +96,7 @@ function App() {
     };
   }, []);
 
-  async function mutate(action: () => Promise<void>, message: string) {
+  async function mutate(action: () => Promise<void>, message: MessageKey) {
     setBusy(true);
     setError('');
     setNotice('');
@@ -86,7 +105,7 @@ function App() {
       setNow(Date.now());
       setNotice(message);
     } catch (failure) {
-      setError((failure as Error).message);
+      setError(errorKey(failure));
     } finally {
       setBusy(false);
     }
@@ -98,7 +117,7 @@ function App() {
       setEntries(previous => [...(previous ?? []).filter(entry => entry.id !== saved.id), saved]
         .sort((a, b) => b.at - a.at || b.id - a.id));
       setEditor(undefined);
-    }, id ? 'Změny byly uloženy.' : 'Úkon byl zaznamenán.');
+    }, id ? 'changesSaved' : 'activitySaved');
   }
 
   function submit(event: FormEvent) {
@@ -107,7 +126,7 @@ function App() {
     const at = editor.original !== undefined && editor.time === localDateTime(editor.original)
       ? editor.original : new Date(editor.time).getTime();
     if (!Number.isFinite(at)) {
-      setError('Zadejte platné datum a čas.');
+      setError('invalidDateTime');
       return;
     }
     void save(editor.activity, at, editor.id);
@@ -115,89 +134,155 @@ function App() {
 
   return <>
     <header className="top"><div className="shell header">
-      <a className="brand" href="#prehled"><span className="brand-icon" aria-hidden="true">♥</span> Deníček miminka</a>
-      <nav aria-label="Hlavní navigace">{pages.map(item =>
+      <a className="brand" href="#prehled"><span className="brand-icon" aria-hidden="true">♥</span> {t.brand}</a>
+      <nav aria-label={t.navigation}>{pages.map(item =>
         <a key={item.id} href={'#' + item.id} aria-current={page === item.id ? 'page' : undefined}>
-          <span aria-hidden="true">{item.icon}</span> {item.label}
+          <span aria-hidden="true">{item.icon}</span> {t[item.label]}
         </a>
       )}</nav>
+      <LanguagePicker locale={locale} onChange={setLanguage} />
     </div></header>
     <main className="shell">
       <div className="intro">
-        <h1>{page === 'prehled' ? 'Přehled péče' : page === 'grafy' ? 'Grafy' : 'Záznamy'}</h1>
-        <p>{page === 'prehled' ? 'Krmení a přebalení za posledních 24 hodin.' :
-          page === 'grafy' ? 'Počet úkonů podle dne ve vybraném období.' : 'Procházejte a upravujte uložené úkony.'}</p>
+        <h1>{t[activePage.title]}</h1>
+        <p>{t[activePage.description]}</p>
       </div>
-      {notice && <p className="notice" role="status">{notice}</p>}
-      {error && <p className="error" role="alert">{error} {!entries && <button onClick={load}>Zkusit znovu</button>}</p>}
-      {!entries && !error && <p role="status">Načítám záznamy…</p>}
+      {notice && <p className="notice" role="status">{t[notice]}</p>}
+      {error && <p className="error" role="alert">{t[error]} {!entries && <button onClick={load}>{t.retry}</button>}</p>}
+      {!entries && !error && <p role="status">{t.loading}</p>}
       {page === 'prehled' && <div className="grid">
-        {activities.map(activity => <Timeline key={activity.id} activity={activity}
+        {activities.map(activity => <Timeline locale={locale} key={activity.id} activity={activity}
           entries={(entries ?? []).filter(entry => entry.activity === activity.id && entry.at >= now - DAY && entry.at <= now)}
           loading={!entries} now={now} disabled={busy || !entries}
           onNow={() => void save(activity.id)}
           onPick={() => setEditor({ activity: activity.id, time: localDateTime(Date.now()) })} />)}
       </div>}
-      {page === 'grafy' && entries && <Charts entries={entries} now={now} />}
-      {page === 'zaznamy' && entries && <section className="panel" aria-label="Uložené záznamy">
-        {entries.length === 0 && <p className="muted">Zatím tu nejsou žádné záznamy.</p>}
+      {page === 'grafy' && entries && <Charts locale={locale} entries={entries} now={now} />}
+      {page === 'zaznamy' && entries && <section className="panel" aria-label={t.savedRecords}>
+        {entries.length === 0 && <p className="muted">{t.noRecords}</p>}
         <ul className="records">{entries.slice(0, limit).map(entry => {
           const activity = activities.find(item => item.id === entry.activity);
           if (!activity) return null;
           return <li key={entry.id} className="record" style={theme(activity)}>
             <span className="tile" aria-hidden="true">{activity.icon}</span>
-            <div className="record-label"><strong>{activity.label}</strong><time dateTime={new Date(entry.at).toISOString()}>{dateTime(entry.at)}</time></div>
+            <div className="record-label"><strong>{activity.label[language]}</strong><time dateTime={new Date(entry.at).toISOString()}>{dateTime(entry.at)}</time></div>
             <div className="actions">
-              <button disabled={busy} onClick={() => setEditor({ id: entry.id, activity: entry.activity, original: entry.at, time: localDateTime(entry.at) })}>Upravit</button>
-              <button className="danger-text" disabled={busy} onClick={() => setDeleting(entry)}>Smazat</button>
+              <button disabled={busy} onClick={() => setEditor({ id: entry.id, activity: entry.activity, original: entry.at, time: localDateTime(entry.at) })}>{t.edit}</button>
+              <button className="danger-text" disabled={busy} onClick={() => setDeleting(entry)}>{t.delete}</button>
             </div>
           </li>;
         })}</ul>
-        {entries.length > limit && <button onClick={() => setLimit(limit + 30)}>Zobrazit další</button>}
+        {entries.length > limit && <button onClick={() => setLimit(limit + 30)}>{t.showMore}</button>}
       </section>}
     </main>
     {editor && <Modal onClose={() => !busy && setEditor(undefined)}>
-      <h2>{editor.id ? 'Upravit záznam' : 'Zadat čas úkonu'}</h2>
+      <h2 id="modal-heading">{editor.id ? t.editRecord : t.enterActivityTime}</h2>
       <form onSubmit={submit}>
-        <label>Úkon<select value={editor.activity} onChange={event => {
+        <label>{t.activity}<select value={editor.activity} onChange={event => {
           const activity = activities.find(item => item.id === event.target.value);
           if (activity) setEditor({ ...editor, activity: activity.id });
-        }}>{activities.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>
-        <label>Datum a čas<input type="datetime-local" required max={localDateTime(Date.now())}
+        }}>{activities.map(item => <option key={item.id} value={item.id}>{item.label[language]}</option>)}</select></label>
+        <label>{t.dateAndTime}<input type="datetime-local" required max={localDateTime(Date.now())}
           value={editor.time} onChange={event => setEditor({ ...editor, time: event.target.value })} /></label>
-        {error && <p className="error" role="alert">{error}</p>}
-        <div className="actions"><button type="button" disabled={busy} onClick={() => setEditor(undefined)}>Zrušit</button>
-          <button className="primary" disabled={busy}>Uložit</button></div>
+        {error && <p className="error" role="alert">{t[error]}</p>}
+        <div className="actions"><button type="button" disabled={busy} onClick={() => setEditor(undefined)}>{t.cancel}</button>
+          <button className="primary" disabled={busy}>{t.save}</button></div>
       </form>
     </Modal>}
     {deleting && <Modal onClose={() => !busy && setDeleting(undefined)}>
-      <h2>Smazat záznam?</h2>
-      <p>{activities.find(item => item.id === deleting.activity)?.label} · {dateTime(deleting.at)}</p>
-      {error && <p className="error" role="alert">{error}</p>}
-      <div className="actions"><button disabled={busy} onClick={() => setDeleting(undefined)}>Zrušit</button>
+      <h2 id="modal-heading">{t.deleteRecord}</h2>
+      <p>{activities.find(item => item.id === deleting.activity)?.label[language]} · {dateTime(deleting.at)}</p>
+      {error && <p className="error" role="alert">{t[error]}</p>}
+      <div className="actions"><button disabled={busy} onClick={() => setDeleting(undefined)}>{t.cancel}</button>
         <button className="danger" disabled={busy} onClick={() => void mutate(async () => {
           await request('/' + deleting.id, 'DELETE');
           setEntries(previous => previous?.filter(entry => entry.id !== deleting.id) ?? []);
           setDeleting(undefined);
-        }, 'Záznam byl smazán.')}>Smazat</button></div>
+        }, 'recordDeleted')}>{t.delete}</button></div>
     </Modal>}
   </>;
+}
+
+const languageNames = { cs: 'Čeština', en: 'English' } satisfies Record<Language, string>;
+const languages = Object.keys(languageNames) as Language[];
+
+function LanguagePicker({ locale, onChange }: { locale: Locale; onChange: (language: Language) => void }) {
+  const { language, messages } = locale;
+  const pickerRef = useRef<HTMLDetailsElement>(null);
+
+  useEffect(() => {
+    const closeOutside = (event: Event) => {
+      const picker = pickerRef.current;
+      if (picker?.open && event.target instanceof Node && !picker.contains(event.target)) {
+        picker.open = false;
+      }
+    };
+    document.addEventListener('pointerdown', closeOutside);
+    document.addEventListener('focusin', closeOutside);
+    return () => {
+      document.removeEventListener('pointerdown', closeOutside);
+      document.removeEventListener('focusin', closeOutside);
+    };
+  }, []);
+
+  return <details className="language" ref={pickerRef}
+    onKeyDown={event => {
+      if (event.key === 'Escape' && event.currentTarget.open) {
+        event.preventDefault();
+        event.currentTarget.open = false;
+        event.currentTarget.querySelector('summary')?.focus();
+      }
+    }}>
+    <summary aria-label={messages.language + ' (' + languageNames[language] + ')'}>
+      <Flag language={language} />
+    </summary>
+    <div className="language-options" role="group" aria-label={messages.language}>
+      {languages.map(option => <button type="button" key={option} lang={option} aria-label={languageNames[option]}
+        aria-pressed={option === language} onClick={() => {
+          onChange(option);
+          const picker = pickerRef.current;
+          if (picker) {
+            picker.open = false;
+            picker.querySelector('summary')?.focus();
+          }
+        }}>
+        <Flag language={option} />
+      </button>)}
+    </div>
+  </details>;
+}
+
+function Flag({ language }: { language: Language }) {
+  return <svg viewBox="0 0 30 20" aria-hidden="true" focusable="false">
+    {language === 'cs' ? <>
+      <path fill="#fff" d="M0 0h30v20H0z" />
+      <path fill="#d7141a" d="M0 10h30v10H0z" />
+      <path fill="#11457e" d="M0 0l15 10L0 20z" />
+    </> : <>
+      <path fill="#012169" d="M0 0h30v20H0z" />
+      <path stroke="#fff" strokeWidth="4" d="m0 0 30 20M30 0 0 20" />
+      <path fill="#c8102e" d="M0 0v1l15 10V10zm30 0h-2L14 10h2zM0 20h2l14-10h-2zm30 0v-1L15 9v1z" />
+      <path stroke="#fff" strokeWidth="6" d="M15 0v20M0 10h30" />
+      <path stroke="#c8102e" strokeWidth="3.5" d="M15 0v20M0 10h30" />
+    </>}
+  </svg>;
 }
 
 function Modal({ children, onClose }: { children: React.ReactNode; onClose: () => void }) {
   return <dialog aria-labelledby="modal-heading" ref={element => { if (element && !element.open) element.showModal(); }}
     onCancel={event => { event.preventDefault(); onClose(); }}>
-    <div id="modal-heading" className="sr-only">Správa záznamu</div>{children}
+    {children}
   </dialog>;
 }
 
-type TimelineProps = { activity: Activity; entries: Entry[] } & (
+type TimelineProps = { locale: Locale; activity: Activity; entries: Entry[] } & (
   { day: string } |
   { loading: boolean; now: number; disabled: boolean; onNow: () => void; onPick: () => void }
 );
 
 function Timeline(props: TimelineProps) {
-  const { activity, entries } = props;
+  const { activity, entries, locale } = props;
+  const { language, messages: t, formatDay, formatTime } = locale;
   const last = entries[0];
   const groups = new Map<string, { entry: Entry; previous?: Entry }[]>();
   entries.forEach((entry, index) => {
@@ -208,34 +293,33 @@ function Timeline(props: TimelineProps) {
   });
 
   return <section className="panel timeline" style={theme(activity)}>
-    <div className="card-title"><span className="tile" aria-hidden="true">{activity.icon}</span><h2>{activity.label}</h2></div>
+    <div className="card-title"><span className="tile" aria-hidden="true">{activity.icon}</span><h2>{activity.label[language]}</h2></div>
     {'day' in props ? <p className="timeline-range">00:00–23:59</p> : <>
-      <div className="last"><span>Od posledního úkonu</span>
-        <strong>{last ? elapsed(props.now - last.at) : '—'}</strong>
-        {last && <time dateTime={new Date(last.at).toISOString()}>{timeFormat.format(last.at)}</time>}
+      <div className="last"><span>{t.sinceLast}</span>
+        <strong>{last ? props.now - last.at < 60_000 ? t.justNow : elapsed(props.now - last.at) : '—'}</strong>
+        {last && <time dateTime={new Date(last.at).toISOString()}>{formatTime(last.at)}</time>}
       </div>
       <div className="actions quick">
-        <button className="primary" disabled={props.disabled} onClick={props.onNow}>＋ Zapsat teď</button>
-        <button disabled={props.disabled} onClick={props.onPick}>Zadat čas</button>
+        <button className="primary" disabled={props.disabled} onClick={props.onNow}>＋ {t.logNow}</button>
+        <button disabled={props.disabled} onClick={props.onPick}>{t.enterTime}</button>
       </div>
     </>}
-    <h3>Časová osa</h3>
+    <h3>{t.timeline}</h3>
     {entries.length ? <div className="event-groups">{[...groups].map(([day, group]) =>
       <div key={day} className="event-group">
         <h4><time dateTime={day}>{formatDay(day)}</time></h4>
         <ol className="events">{group.map(({ entry, previous }) => <li key={entry.id}>
-          <time dateTime={new Date(entry.at).toISOString()}>{timeFormat.format(entry.at)}</time>
-          {previous && <span>Po {elapsed(entry.at - previous.at).toLowerCase().replace('právě teď', 'méně než 1 min')}</span>}
+          <time dateTime={new Date(entry.at).toISOString()}>{formatTime(entry.at)}</time>
+          {previous && <span>{t.after} {entry.at - previous.at < 60_000 ? t.lessThanMinute : elapsed(entry.at - previous.at)}</span>}
         </li>)}</ol>
       </div>
-    )}</div> : <p className="muted">{'day' in props ? 'V tento den tu nejsou žádné záznamy.' :
-      props.loading ? '—' : 'Za posledních 24 hodin tu nejsou žádné záznamy.'}</p>}
+    )}</div> : <p className="muted">{'day' in props ? t.noRecordsForDay :
+      props.loading ? '—' : t.noRecentRecords}</p>}
   </section>;
 }
 
-const formatDay = (day: string) => dateFormat.format(new Date(day + 'T12:00'));
-
-function Charts({ entries, now }: { entries: Entry[]; now: number }) {
+function Charts({ entries, now, locale }: { entries: Entry[]; now: number; locale: Locale }) {
+  const { language, messages: t, formatDay } = locale;
   const today = localDateTime(now).slice(0, 10);
   const weekAgo = new Date(now);
   weekAgo.setDate(weekAgo.getDate() - 6);
@@ -256,15 +340,15 @@ function Charts({ entries, now }: { entries: Entry[]; now: number }) {
   let peak = 1;
   for (const bucket of counts.values()) for (const records of bucket.values()) peak = Math.max(peak, records.length);
   return <>
-    <section className="panel filters" aria-label="Období grafu">
-      <label>Od<input type="date" value={start} onChange={event => setStart(event.target.value)} /></label>
-      <label>Do<input type="date" value={end} onChange={event => setEnd(event.target.value)} /></label>
+    <section className="panel filters" aria-label={t.chartPeriod}>
+      <label>{t.from}<input type="date" value={start} onChange={event => setStart(event.target.value)} /></label>
+      <label>{t.to}<input type="date" value={end} onChange={event => setEnd(event.target.value)} /></label>
     </section>
-    {!valid ? <p role="alert">Vyberte platné počáteční a koncové datum.</p> :
+    {!valid ? <p role="alert">{t.invalidRange}</p> :
       <div className="grid">{activities.map(activity => <section key={activity.id} className="panel chart" style={theme(activity)}>
-        <div className="card-title"><span className="tile" aria-hidden="true">{activity.icon}</span><h2>{activity.label}</h2></div>
+        <div className="card-title"><span className="tile" aria-hidden="true">{activity.icon}</span><h2>{activity.label[language]}</h2></div>
         {days.some(day => counts.get(day)?.has(activity.id)) ? <>
-          <p className="muted">Zobrazeny jsou dny se záznamy.</p>
+          <p className="muted">{t.chartDays}</p>
           <ul className="bars">{days.map(day => {
             const records = counts.get(day)?.get(activity.id) ?? [];
             return <li key={day}><details>
@@ -274,10 +358,10 @@ function Charts({ entries, now }: { entries: Entry[]; now: number }) {
                 <span className="track" aria-hidden="true"><span className="bar" style={{ width: records.length / peak * 100 + '%' }} /></span>
                 <strong>{records.length}</strong>
               </summary>
-              <Timeline activity={activity} entries={records} day={day} />
+              <Timeline locale={locale} activity={activity} entries={records} day={day} />
             </details></li>;
           })}</ul>
-        </> : <p className="muted">Ve vybraném období nejsou žádné záznamy.</p>}
+        </> : <p className="muted">{t.noRecordsForPeriod}</p>}
       </section>)}</div>}
   </>;
 }
