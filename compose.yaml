@@ -1,0 +1,11 @@
+services:
+  diary:
+    build: .
+    ports:
+      - "8090:8080"
+    volumes:
+      - diary-data:/data
+    restart: unless-stopped
+
+volumes:
+  diary-data:
